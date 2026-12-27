@@ -1,8 +1,10 @@
 import html
+import json
 import logging
 import os
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 import feedparser
@@ -12,26 +14,31 @@ from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-# ================= CONFIGURATION (Render Environment Variables) =================
+# ================= CONFIGURATION =================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)
 CHANNEL_ID = os.environ.get("CHANNEL_ID", "").strip()
 MONGO_URI = os.environ.get("MONGO_URI", "").strip()
 CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL") or 30)
-# ==============================================================================
+# =================================================
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
 )
 logger = logging.getLogger(__name__)
 
-# RAM Cache
-CACHED_SITES = set()
+# RAM Cache: { site_key: {"mode": "rss|wp_json|sitemap|html", "fetch_url": "..."} }
+CACHED_SITES = {}
 CACHED_SEEN = set()
 
-# MongoDB Collections
 sites_col = None
 seen_col = None
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 
 # ================= RENDER KEEP-ALIVE WEB SERVER =================
@@ -40,7 +47,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"Telegram Monitor Bot (MongoDB) is Running!")
+        self.wfile.write(b"Advance Telegram Monitor Bot is Running!")
 
     def do_HEAD(self):
         self.send_response(200)
@@ -67,22 +74,38 @@ def init_db():
     sites_col = db["sites"]
     seen_col = db["seen_posts"]
 
-    CACHED_SITES.update(doc["_id"] for doc in sites_col.find({}, {"_id": 1}))
+    for doc in sites_col.find({}):
+        key = doc["_id"]
+        CACHED_SITES[key] = {
+            "mode": doc.get("mode", "rss"),
+            "fetch_url": doc.get("fetch_url", key),
+        }
+
     CACHED_SEEN.update(doc["_id"] for doc in seen_col.find({}, {"_id": 1}))
-    logger.info(f"MongoDB Connected! Loaded {len(CACHED_SITES)} sites, {len(CACHED_SEEN)} posts")
+    logger.info(f"MongoDB Connected! {len(CACHED_SITES)} sites, {len(CACHED_SEEN)} posts")
 
 
-def add_site_db(url):
-    CACHED_SITES.add(url)
-    sites_col.update_one({"_id": url}, {"$set": {"_id": url}}, upsert=True)
+def add_site_db(site_key, mode, fetch_url):
+    CACHED_SITES[site_key] = {"mode": mode, "fetch_url": fetch_url}
+    sites_col.update_one(
+        {"_id": site_key},
+        {"$set": {"_id": site_key, "mode": mode, "fetch_url": fetch_url}},
+        upsert=True,
+    )
 
 
-def remove_site_db(url):
-    if url not in CACHED_SITES:
-        return False
-    CACHED_SITES.discard(url)
-    sites_col.delete_one({"_id": url})
-    return True
+def remove_site_db(query):
+    query = query.strip().rstrip("/")
+    target = None
+    for key, info in CACHED_SITES.items():
+        if key.rstrip("/") == query or info["fetch_url"].rstrip("/") == query or query in key:
+            target = key
+            break
+    if not target:
+        return None
+    CACHED_SITES.pop(target, None)
+    sites_col.delete_one({"_id": target})
+    return target
 
 
 def mark_post_seen(link):
@@ -92,47 +115,264 @@ def mark_post_seen(link):
     seen_col.update_one({"_id": link}, {"$set": {"_id": link}}, upsert=True)
 
 
-# ================= FEED FETCHER =================
-async def fetch_feed(session, url):
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    }
-    try:
-        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-            if resp.status == 200:
-                text = await resp.text()
-                parsed = feedparser.parse(text)
-                if parsed.entries:
-                    return parsed.entries
-    except Exception as e:
-        logger.error(f"Error fetching {url}: {e}")
-    return []
-
-
-async def resolve_feed_url(raw_url):
-    raw_url = raw_url.strip().rstrip("/")
-    if not raw_url.startswith(("http://", "https://")):
-        raw_url = "https://" + raw_url
-
-    candidates = [raw_url]
-    if not raw_url.endswith(("/feed", ".xml", ".rss")):
-        candidates.append(f"{raw_url}/feed/")
-        candidates.append(f"{raw_url}/rss/")
-
-    async with aiohttp.ClientSession() as session:
-        for test_url in candidates:
-            entries = await fetch_feed(session, test_url)
-            if entries:
-                return test_url, entries
-    return None, []
-
-
-def clean_html(raw_html):
+# ================= HELPERS & PARSERS =================
+def clean_html(raw_html, limit=400):
     if not raw_html:
         return ""
     soup = BeautifulSoup(raw_html, "html.parser")
     text = soup.get_text(separator=" ", strip=True)
-    return text[:400] + "..." if len(text) > 400 else text
+    return text[:limit] + "..." if len(text) > limit else text
+
+
+def extract_urls(raw_url):
+    raw_url = raw_url.strip()
+    if not raw_url.startswith(("http://", "https://")):
+        raw_url = "https://" + raw_url
+    parsed = urlparse(raw_url)
+    root = f"{parsed.scheme}://{parsed.netloc}"
+    return raw_url.rstrip("/"), root
+
+
+def is_cloudflare_block(status, text):
+    lower = text.lower()
+    if status in (403, 503) and (
+        "cloudflare" in lower
+        or "just a moment" in lower
+        or "cf-browser-verification" in lower
+        or "enable javascript and cookies" in lower
+    ):
+        return True
+    return False
+
+
+async def fetch_raw(session, url):
+    try:
+        async with session.get(
+            url, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=15), allow_redirects=True
+        ) as resp:
+            text = await resp.text(errors="ignore")
+            return resp.status, str(resp.url), text, None
+    except Exception as e:
+        return 0, url, "", str(e)
+
+
+def parse_rss_entries(text):
+    parsed = feedparser.parse(text)
+    items = []
+    for entry in parsed.entries[:15]:
+        link = entry.get("link")
+        if not link:
+            continue
+        items.append({
+            "title": entry.get("title", "New Post"),
+            "link": link,
+            "summary": clean_html(entry.get("summary", "") or entry.get("description", "")),
+            "published": entry.get("published", ""),
+        })
+    return items
+
+
+def parse_wp_json_entries(text):
+    try:
+        data = json.loads(text)
+        if not isinstance(data, list):
+            return []
+        items = []
+        for post in data[:15]:
+            link = post.get("link")
+            title_obj = post.get("title", {})
+            title = clean_html(title_obj.get("rendered", "")) if isinstance(title_obj, dict) else str(title_obj)
+            excerpt_obj = post.get("excerpt", {})
+            summary = clean_html(excerpt_obj.get("rendered", "")) if isinstance(excerpt_obj, dict) else ""
+            if link and title:
+                items.append({
+                    "title": title,
+                    "link": link,
+                    "summary": summary,
+                    "published": post.get("date", ""),
+                })
+        return items
+    except Exception:
+        return []
+
+
+def parse_sitemap_entries(text, root):
+    soup = BeautifulSoup(text, "html.parser")
+    items = []
+    root_clean = root.rstrip("/")
+    for url_tag in soup.find_all("url"):
+        loc_tag = url_tag.find("loc")
+        if not loc_tag:
+            continue
+        loc = loc_tag.get_text(strip=True)
+        if not loc or loc.rstrip("/") == root_clean:
+            continue
+        lastmod_tag = url_tag.find("lastmod")
+        lastmod = lastmod_tag.get_text(strip=True) if lastmod_tag else ""
+        slug = loc.rstrip("/").split("/")[-1].replace("-", " ").title()
+        items.append({
+            "title": slug or "New Post",
+            "link": loc,
+            "summary": "",
+            "published": lastmod,
+        })
+    # Agar lastmod hai toh sabse naye upar rakhein
+    if items and any(i["published"] for i in items):
+        items.sort(key=lambda x: x["published"], reverse=True)
+    return items[:15]
+
+
+def parse_html_entries(text, base_url):
+    soup = BeautifulSoup(text, "html.parser")
+    base_domain = urlparse(base_url).netloc
+    skip_words = ("/category/", "/tag/", "/author/", "/page/", "/genre/", "/year/", "/contact", "/privacy", "/dmca", "/about", "/login", "wp-login", "#")
+
+    candidates = []
+    # Method 1: <article> tags ke andar se main link
+    articles = soup.find_all("article")
+    if len(articles) >= 2:
+        for art in articles:
+            a_tag = art.select_one("h1 a, h2 a, h3 a, h4 a") or art.find("a", href=True)
+            if a_tag:
+                candidates.append(a_tag)
+
+    # Method 2: Headings ke andar ke links
+    if not candidates:
+        candidates = soup.select("main h2 a, main h3 a, h2 a, h3 a, h4 a")
+
+    items = []
+    seen_links = set()
+    for a in candidates:
+        href = a.get("href", "").strip()
+        if not href or any(sw in href.lower() for sw in skip_words):
+            continue
+        full_url = urljoin(base_url, href)
+        parsed = urlparse(full_url)
+        if parsed.scheme not in ("http", "https") or parsed.netloc != base_domain:
+            continue
+        if len(parsed.path.strip("/")) < 3 and not parsed.query:
+            continue
+        title = a.get("title") or a.get_text(" ", strip=True)
+        title = " ".join(title.split())
+        if len(title) < 6 or full_url in seen_links:
+            continue
+        seen_links.add(full_url)
+        items.append({
+            "title": title[:150],
+            "link": full_url,
+            "summary": "",
+            "published": "",
+        })
+        if len(items) >= 15:
+            break
+    return items
+
+
+# ================= 5-LAYER AUTO DETECTOR =================
+async def smart_detect_site(raw_url):
+    given_url, root = extract_urls(raw_url)
+    diagnostics = []
+
+    async with aiohttp.ClientSession() as session:
+        # Step 1: Agar direct feed/xml URL diya ho
+        if given_url.endswith((".xml", ".rss", "/feed")):
+            status, final_url, text, err = await fetch_raw(session, given_url)
+            if status == 200:
+                items = parse_rss_entries(text)
+                if items:
+                    return root, "rss", final_url, items, "Direct RSS Feed"
+
+        # Step 2: Homepage check karein
+        status, final_home, home_html, err = await fetch_raw(session, root)
+        if err:
+            return None, None, None, [], f"Connection Error: {err}"
+        if is_cloudflare_block(status, home_html):
+            return None, None, None, [], f"Cloudflare Bot Protection (HTTP {status}) — Render server ko website block kar rahi hai."
+        if status >= 400:
+            diagnostics.append(f"Homepage HTTP {status}")
+
+        # Redirect hone par naya root domain update karein
+        parsed_home = urlparse(final_home)
+        actual_root = f"{parsed_home.scheme}://{parsed_home.netloc}"
+
+        # Layer 1 & 2: HTML se RSS Auto-discovery + Standard feeds
+        feed_candidates = []
+        if home_html:
+            soup = BeautifulSoup(home_html, "html.parser")
+            for link_tag in soup.find_all("link", rel=lambda r: r and "alternate" in r):
+                ltype = (link_tag.get("type") or "").lower()
+                if "rss" in ltype or "atom" in ltype or "xml" in ltype:
+                    href = link_tag.get("href")
+                    if href:
+                        feed_candidates.append(urljoin(final_home, href))
+
+        feed_candidates.extend([
+            f"{actual_root}/feed/",
+            f"{actual_root}/rss/",
+            f"{actual_root}/atom.xml",
+            f"{actual_root}/feed.xml",
+        ])
+
+        for f_url in dict.fromkeys(feed_candidates):
+            st, f_final, f_text, _ = await fetch_raw(session, f_url)
+            if st == 200:
+                items = parse_rss_entries(f_text)
+                if items:
+                    return actual_root, "rss", f_final, items, "RSS Feed Detected"
+
+        # Layer 3: WordPress REST API
+        wp_url = f"{actual_root}/wp-json/wp/v2/posts?per_page=10"
+        st, wp_final, wp_text, _ = await fetch_raw(session, wp_url)
+        if st == 200:
+            items = parse_wp_json_entries(wp_text)
+            if items:
+                return actual_root, "wp_json", wp_final, items, "WordPress JSON API Detected"
+
+        # Layer 4: Sitemap XML
+        for sm_url in [f"{actual_root}/post-sitemap.xml", f"{actual_root}/sitemap-posts.xml", f"{actual_root}/sitemap.xml"]:
+            st, sm_final, sm_text, _ = await fetch_raw(session, sm_url)
+            if st == 200:
+                # Agar sitemap index hai toh post-sitemap dhundhein
+                if "<sitemapindex" in sm_text.lower():
+                    sm_soup = BeautifulSoup(sm_text, "html.parser")
+                    sub_locs = [
+                        t.get_text(strip=True) for t in sm_soup.find_all("loc")
+                        if "post" in t.get_text(strip=True).lower()
+                    ]
+                    if sub_locs:
+                        st2, sm2_final, sm2_text, _ = await fetch_raw(session, sub_locs[-1])
+                        if st2 == 200:
+                            items = parse_sitemap_entries(sm2_text, actual_root)
+                            if items:
+                                return actual_root, "sitemap", sm2_final, items, "Sitemap XML Detected"
+                else:
+                    items = parse_sitemap_entries(sm_text, actual_root)
+                    if items:
+                        return actual_root, "sitemap", sm_final, items, "Sitemap XML Detected"
+
+        # Layer 5: Smart HTML Fallback
+        if status == 200 and home_html:
+            items = parse_html_entries(home_html, final_home)
+            if len(items) >= 2:
+                return actual_root, "html", final_home, items, "Smart HTML Scraper Mode"
+
+        reason = ", ".join(diagnostics) if diagnostics else "RSS, WP-JSON, Sitemap, aur HTML me koi readable post nahi mili."
+        return None, None, None, [], reason
+
+
+async def fetch_by_mode(session, site_key, mode, fetch_url):
+    status, final_url, text, _ = await fetch_raw(session, fetch_url)
+    if status != 200 or not text:
+        return []
+    if mode == "rss":
+        return parse_rss_entries(text)
+    if mode == "wp_json":
+        return parse_wp_json_entries(text)
+    if mode == "sitemap":
+        return parse_sitemap_entries(text, site_key)
+    if mode == "html":
+        return parse_html_entries(text, final_url)
+    return []
 
 
 # ================= BOT COMMANDS =================
@@ -140,13 +380,43 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     msg = (
-        "👋 <b>Website Monitor Bot Ready Hai! (MongoDB)</b>\n\n"
+        "👋 <b>Advance Website Monitor Bot Ready Hai!</b>\n\n"
         "<b>Commands:</b>\n"
         "• <code>/add https://example.com</code> - Website add karein\n"
+        "• <code>/test https://example.com</code> - Bina add kiye check karein\n"
         "• <code>/list</code> - Added websites dekhein\n"
-        "• <code>/remove feed_url</code> - Website hatayein"
+        "• <code>/remove https://example.com</code> - Website hatayein\n"
+        "• <code>/check</code> - Abhi turant sabhi sites check karein"
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+
+
+async def test_website(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: <code>/test https://website.com</code>", parse_mode=ParseMode.HTML)
+        return
+
+    status_msg = await update.message.reply_text("🧪 Website ko 5 tariko se scan kiya ja raha hai...")
+    site_key, mode, fetch_url, items, info = await smart_detect_site(context.args[0])
+
+    if not site_key:
+        await status_msg.edit_text(f"❌ <b>Failed!</b>\n📌 <b>Reason:</b> {html.escape(info)}", parse_mode=ParseMode.HTML)
+        return
+
+    latest = items[0]
+    await status_msg.edit_text(
+        f"✅ <b>Site Supported Hai!</b>\n"
+        f"🌐 Site: <code>{html.escape(site_key)}</code>\n"
+        f"⚙️ Mode: <b>{mode.upper()}</b> ({html.escape(info)})\n"
+        f"📰 Posts Found: {len(items)}\n"
+        f"📌 Latest: {html.escape(latest['title'])}\n"
+        f"🔗 {latest['link']}\n\n"
+        f"Add karne ke liye bhejein:\n<code>/add {html.escape(site_key)}</code>",
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
 
 
 async def add_website(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -156,31 +426,28 @@ async def add_website(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Usage: <code>/add https://website.com</code>", parse_mode=ParseMode.HTML)
         return
 
-    raw_url = context.args[0]
-    status_msg = await update.message.reply_text("🔍 Website check ki ja rahi hai...")
+    status_msg = await update.message.reply_text("🔍 Advance scan chal raha hai (RSS / API / Sitemap / HTML)...")
+    site_key, mode, fetch_url, items, info = await smart_detect_site(context.args[0])
 
-    feed_url, entries = await resolve_feed_url(raw_url)
-    if not feed_url:
+    if not site_key:
         await status_msg.edit_text(
-            "❌ Is website par valid RSS Feed nahi mila (ya Cloudflare ne block kiya hai).\n"
-            "Tip: Direct <code>/feed/</code> link try karein.",
+            f"❌ <b>Website Add Nahi Ho Payi</b>\n"
+            f"📌 <b>Reason:</b> {html.escape(info)}",
             parse_mode=ParseMode.HTML,
         )
         return
 
-    add_site_db(feed_url)
+    add_site_db(site_key, mode, fetch_url)
+    for item in items:
+        mark_post_seen(item["link"])
 
-    for entry in entries:
-        link = entry.get("link")
-        if link:
-            mark_post_seen(link)
-
-    latest_title = html.escape(entries[0].get("title", "No Title"))
+    latest_title = html.escape(items[0]["title"])
     await status_msg.edit_text(
         f"✅ <b>Website Add Ho Gayi!</b>\n"
-        f"🔗 Feed: <code>{html.escape(feed_url)}</code>\n"
+        f"🌐 Site: <code>{html.escape(site_key)}</code>\n"
+        f"⚙️ Mode: <b>{mode.upper()}</b> ({html.escape(info)})\n"
         f"📌 Latest Post: {latest_title}\n\n"
-        f"Ab naya post aate hi turant channel par alert aayega.",
+        f"Ab naya post aate hi turant channel par link aa jayega.",
         parse_mode=ParseMode.HTML,
     )
 
@@ -192,64 +459,80 @@ async def list_websites(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Abhi koi website add nahi hai.")
         return
 
-    text = "📋 <b>Monitored Websites:</b>\n\n" + "\n".join(
-        [f"{i+1}. <code>{html.escape(s)}</code>" for i, s in enumerate(sorted(CACHED_SITES))]
-    )
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+    lines = [
+        f"{i+1}. <code>{html.escape(k)}</code> [<b>{v['mode'].upper()}</b>]"
+        for i, (k, v) in enumerate(sorted(CACHED_SITES.items()))
+    ]
+    await update.message.reply_text("📋 <b>Monitored Websites:</b>\n\n" + "\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def remove_website(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     if not context.args:
-        await update.message.reply_text("Usage: <code>/remove feed_url</code>", parse_mode=ParseMode.HTML)
+        await update.message.reply_text("Usage: <code>/remove website.com</code>", parse_mode=ParseMode.HTML)
         return
 
-    url = context.args[0].strip()
-    if remove_site_db(url):
-        await update.message.reply_text(f"🗑 Removed: <code>{html.escape(url)}</code>", parse_mode=ParseMode.HTML)
+    removed = remove_site_db(context.args[0])
+    if removed:
+        await update.message.reply_text(f"🗑 Removed: <code>{html.escape(removed)}</code>", parse_mode=ParseMode.HTML)
     else:
-        await update.message.reply_text("❌ Ye URL list me nahi mila. <code>/list</code> se exact URL copy karein.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text("❌ Ye website list me nahi mili. <code>/list</code> dekhein.", parse_mode=ParseMode.HTML)
+
+
+async def manual_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    msg = await update.message.reply_text("🔄 Sabhi websites abhi check ki ja rahi hain...")
+    sent_count = await run_check_cycle(context)
+    await msg.edit_text(f"✅ Check complete! Naye posts bheje gaye: <b>{sent_count}</b>", parse_mode=ParseMode.HTML)
 
 
 # ================= BACKGROUND CHECKER =================
-async def check_all_sites(context: ContextTypes.DEFAULT_TYPE):
+async def run_check_cycle(context: ContextTypes.DEFAULT_TYPE):
     if not CACHED_SITES:
-        return
+        return 0
 
+    sent_count = 0
     async with aiohttp.ClientSession() as session:
-        for feed_url in list(CACHED_SITES):
-            entries = await fetch_feed(session, feed_url)
-            if not entries:
+        for site_key, info in list(CACHED_SITES.items()):
+            items = await fetch_by_mode(session, site_key, info["mode"], info["fetch_url"])
+            if not items:
                 continue
 
-            for entry in reversed(entries[:10]):
-                post_link = entry.get("link")
+            for item in reversed(items[:10]):
+                post_link = item["link"]
                 if not post_link or post_link in CACHED_SEEN:
                     continue
 
                 mark_post_seen(post_link)
 
-                title = html.escape(entry.get("title", "New Post"))
-                summary = html.escape(clean_html(entry.get("summary", "")))
-                published = html.escape(entry.get("published", ""))
+                title = html.escape(item["title"])
+                summary = html.escape(item["summary"])
+                published = html.escape(item["published"])
 
-                message = (
-                    f"🆕 <b>{title}</b>\n\n"
-                    f"📝 {summary}\n\n"
-                    f"🕒 {published}\n"
-                    f"🔗 <b>Direct Post Link:</b>\n{post_link}"
-                )
+                parts = [f"🆕 <b>{title}</b>"]
+                if summary:
+                    parts.append(f"\n📝 {summary}")
+                if published:
+                    parts.append(f"\n🕒 {published}")
+                parts.append(f"\n🔗 <b>Direct Post Link:</b>\n{post_link}")
 
                 try:
                     await context.bot.send_message(
                         chat_id=CHANNEL_ID,
-                        text=message,
+                        text="\n".join(parts),
                         parse_mode=ParseMode.HTML,
                         disable_web_page_preview=False,
                     )
+                    sent_count += 1
                 except Exception as e:
                     logger.error(f"Channel par send karne me error: {e}")
+    return sent_count
+
+
+async def check_all_sites(context: ContextTypes.DEFAULT_TYPE):
+    await run_check_cycle(context)
 
 
 def main():
@@ -257,18 +540,19 @@ def main():
         raise ValueError("BOT_TOKEN, ADMIN_ID, CHANNEL_ID, aur MONGO_URI Render Environment Variables me set karein!")
 
     init_db()
-
     threading.Thread(target=start_web_server, daemon=True).start()
 
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("add", add_website))
+    app.add_handler(CommandHandler("test", test_website))
     app.add_handler(CommandHandler("list", list_websites))
     app.add_handler(CommandHandler("remove", remove_website))
+    app.add_handler(CommandHandler("check", manual_check))
 
     app.job_queue.run_repeating(check_all_sites, interval=CHECK_INTERVAL, first=5)
 
-    logger.info("Bot chal raha hai...")
+    logger.info("Advance Bot chal raha hai...")
     app.run_polling(drop_pending_updates=True)
 
 
