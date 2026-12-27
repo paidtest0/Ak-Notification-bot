@@ -124,6 +124,10 @@ def clean_html(raw_html, limit=400):
     return text[:limit] + "..." if len(text) > limit else text
 
 
+def clean_domain(netloc):
+    return netloc.lower().removeprefix("www.")
+
+
 def extract_urls(raw_url):
     raw_url = raw_url.strip()
     if not raw_url.startswith(("http://", "https://")):
@@ -216,90 +220,118 @@ def parse_sitemap_entries(text, root):
             "summary": "",
             "published": lastmod,
         })
-    # Agar lastmod hai toh sabse naye upar rakhein
     if items and any(i["published"] for i in items):
         items.sort(key=lambda x: x["published"], reverse=True)
     return items[:15]
 
 
+def extract_link_title(a_tag, parsed_url):
+    title = a_tag.get("title") or a_tag.get_text(" ", strip=True)
+    if not title or len(title.strip()) < 4:
+        img = a_tag.find("img")
+        if img:
+            title = img.get("alt") or img.get("title") or ""
+    title = " ".join((title or "").split())
+    if len(title) < 4:
+        slug = parsed_url.path.strip("/").split("/")[-1]
+        if len(slug) >= 6 and "-" in slug:
+            title = slug.replace("-", " ").title()
+    return title
+
+
 def parse_html_entries(text, base_url):
     soup = BeautifulSoup(text, "html.parser")
-    base_domain = urlparse(base_url).netloc
-    skip_words = ("/category/", "/tag/", "/author/", "/page/", "/genre/", "/year/", "/contact", "/privacy", "/dmca", "/about", "/login", "wp-login", "#")
+    base_dom = clean_domain(urlparse(base_url).netloc)
+    skip_words = (
+        "/category/", "/tag/", "/author/", "/page/", "/genre/", "/year/",
+        "/actor/", "/director/", "/contact", "/privacy", "/dmca", "/about",
+        "/terms", "/login", "/register", "wp-login", "wp-content", "/feed",
+        "javascript:", "mailto:", "tel:", "#"
+    )
 
-    candidates = []
-    # Method 1: <article> tags ke andar se main link
-    articles = soup.find_all("article")
-    if len(articles) >= 2:
-        for art in articles:
-            a_tag = art.select_one("h1 a, h2 a, h3 a, h4 a") or art.find("a", href=True)
-            if a_tag:
-                candidates.append(a_tag)
+    def collect_from_tags(tags, require_slug=False):
+        found = []
+        seen = set()
+        for a in tags:
+            if a.find_parent(["nav", "footer"]):
+                continue
+            href = (a.get("href") or "").strip()
+            if not href or any(sw in href.lower() for sw in skip_words):
+                continue
+            full_url = urljoin(base_url, href)
+            parsed = urlparse(full_url)
+            if parsed.scheme not in ("http", "https") or clean_domain(parsed.netloc) != base_dom:
+                continue
+            path_clean = parsed.path.strip("/")
+            if not path_clean and not parsed.query:
+                continue
+            if require_slug and len(path_clean) < 8 and "-" not in path_clean and not parsed.query:
+                continue
 
-    # Method 2: Headings ke andar ke links
-    if not candidates:
-        candidates = soup.select("main h2 a, main h3 a, h2 a, h3 a, h4 a")
+            title = extract_link_title(a, parsed)
+            if len(title) < 5 or full_url in seen:
+                continue
+            seen.add(full_url)
+            found.append({
+                "title": title[:150],
+                "link": full_url,
+                "summary": "",
+                "published": "",
+            })
+            if len(found) >= 15:
+                break
+        return found
 
-    items = []
-    seen_links = set()
-    for a in candidates:
-        href = a.get("href", "").strip()
-        if not href or any(sw in href.lower() for sw in skip_words):
-            continue
-        full_url = urljoin(base_url, href)
-        parsed = urlparse(full_url)
-        if parsed.scheme not in ("http", "https") or parsed.netloc != base_domain:
-            continue
-        if len(parsed.path.strip("/")) < 3 and not parsed.query:
-            continue
-        title = a.get("title") or a.get_text(" ", strip=True)
-        title = " ".join(title.split())
-        if len(title) < 6 or full_url in seen_links:
-            continue
-        seen_links.add(full_url)
-        items.append({
-            "title": title[:150],
-            "link": full_url,
-            "summary": "",
-            "published": "",
-        })
-        if len(items) >= 15:
-            break
+    # Tier 1: <article> cards
+    art_links = []
+    for art in soup.find_all("article"):
+        a_tag = art.select_one("h1 a, h2 a, h3 a, h4 a") or art.find("a", href=True)
+        if a_tag:
+            art_links.append(a_tag)
+    items = collect_from_tags(art_links)
+    if len(items) >= 2:
+        return items
+
+    # Tier 2: Headings (h1-h5)
+    head_links = soup.select("h1 a, h2 a, h3 a, h4 a, h5 a")
+    items = collect_from_tags(head_links)
+    if len(items) >= 2:
+        return items
+
+    # Tier 3: Universal Grid/Card Links (images/divs inside <a>)
+    all_links = soup.find_all("a", href=True)
+    items = collect_from_tags(all_links, require_slug=True)
     return items
 
 
 # ================= 5-LAYER AUTO DETECTOR =================
 async def smart_detect_site(raw_url):
     given_url, root = extract_urls(raw_url)
-    diagnostics = []
 
     async with aiohttp.ClientSession() as session:
-        # Step 1: Agar direct feed/xml URL diya ho
+        # Direct RSS/XML link agar diya ho
         if given_url.endswith((".xml", ".rss", "/feed")):
-            status, final_url, text, err = await fetch_raw(session, given_url)
+            status, final_url, text, _ = await fetch_raw(session, given_url)
             if status == 200:
                 items = parse_rss_entries(text)
                 if items:
                     return root, "rss", final_url, items, "Direct RSS Feed"
 
-        # Step 2: Homepage check karein
+        # Homepage fetch
         status, final_home, home_html, err = await fetch_raw(session, root)
         if err:
             return None, None, None, [], f"Connection Error: {err}"
         if is_cloudflare_block(status, home_html):
-            return None, None, None, [], f"Cloudflare Bot Protection (HTTP {status}) — Render server ko website block kar rahi hai."
-        if status >= 400:
-            diagnostics.append(f"Homepage HTTP {status}")
+            return None, None, None, [], f"Cloudflare Bot Protection (HTTP {status})"
 
-        # Redirect hone par naya root domain update karein
         parsed_home = urlparse(final_home)
         actual_root = f"{parsed_home.scheme}://{parsed_home.netloc}"
 
-        # Layer 1 & 2: HTML se RSS Auto-discovery + Standard feeds
+        # Layer 1 & 2: RSS Auto-discovery + Standard feeds
         feed_candidates = []
-        if home_html:
-            soup = BeautifulSoup(home_html, "html.parser")
-            for link_tag in soup.find_all("link", rel=lambda r: r and "alternate" in r):
+        soup_home = BeautifulSoup(home_html, "html.parser") if home_html else None
+        if soup_home:
+            for link_tag in soup_home.find_all("link", rel=lambda r: r and "alternate" in r):
                 ltype = (link_tag.get("type") or "").lower()
                 if "rss" in ltype or "atom" in ltype or "xml" in ltype:
                     href = link_tag.get("href")
@@ -328,19 +360,33 @@ async def smart_detect_site(raw_url):
             if items:
                 return actual_root, "wp_json", wp_final, items, "WordPress JSON API Detected"
 
-        # Layer 4: Sitemap XML
-        for sm_url in [f"{actual_root}/post-sitemap.xml", f"{actual_root}/sitemap-posts.xml", f"{actual_root}/sitemap.xml"]:
+        # Layer 4: Sitemaps (robots.txt + standard paths)
+        sitemap_candidates = []
+        r_st, _, r_text, _ = await fetch_raw(session, f"{actual_root}/robots.txt")
+        if r_st == 200 and r_text:
+            for line in r_text.splitlines():
+                if line.lower().startswith("sitemap:"):
+                    sm_u = line.split(":", 1)[1].strip()
+                    if sm_u:
+                        sitemap_candidates.append(sm_u)
+
+        sitemap_candidates.extend([
+            f"{actual_root}/post-sitemap.xml",
+            f"{actual_root}/sitemap-posts.xml",
+            f"{actual_root}/sitemap.xml",
+        ])
+
+        for sm_url in dict.fromkeys(sitemap_candidates):
             st, sm_final, sm_text, _ = await fetch_raw(session, sm_url)
             if st == 200:
-                # Agar sitemap index hai toh post-sitemap dhundhein
                 if "<sitemapindex" in sm_text.lower():
                     sm_soup = BeautifulSoup(sm_text, "html.parser")
-                    sub_locs = [
-                        t.get_text(strip=True) for t in sm_soup.find_all("loc")
-                        if "post" in t.get_text(strip=True).lower()
-                    ]
-                    if sub_locs:
-                        st2, sm2_final, sm2_text, _ = await fetch_raw(session, sub_locs[-1])
+                    all_locs = [t.get_text(strip=True) for t in sm_soup.find_all("loc") if t.get_text(strip=True)]
+                    preferred = [u for u in all_locs if any(k in u.lower() for k in ("post", "movie", "blog", "article", "news"))]
+                    if not preferred:
+                        preferred = [u for u in all_locs if not any(k in u.lower() for k in ("category", "tag", "author", "page", "image"))]
+                    if preferred:
+                        st2, sm2_final, sm2_text, _ = await fetch_raw(session, preferred[-1])
                         if st2 == 200:
                             items = parse_sitemap_entries(sm2_text, actual_root)
                             if items:
@@ -350,14 +396,29 @@ async def smart_detect_site(raw_url):
                     if items:
                         return actual_root, "sitemap", sm_final, items, "Sitemap XML Detected"
 
-        # Layer 5: Smart HTML Fallback
+        # Layer 5: Universal HTML Scraper
         if status == 200 and home_html:
             items = parse_html_entries(home_html, final_home)
             if len(items) >= 2:
                 return actual_root, "html", final_home, items, "Smart HTML Scraper Mode"
 
-        reason = ", ".join(diagnostics) if diagnostics else "RSS, WP-JSON, Sitemap, aur HTML me koi readable post nahi mili."
-        return None, None, None, [], reason
+        # Exact Diagnostics agar kuch na mile
+        page_title = "N/A"
+        total_a = 0
+        if soup_home:
+            t_tag = soup_home.find("title")
+            if t_tag:
+                page_title = t_tag.get_text(strip=True)[:80]
+            total_a = len(soup_home.find_all("a", href=True))
+
+        diag = (
+            f"Koi post detect nahi hui.\n"
+            f"• HTTP Status: {status}\n"
+            f"• Page Title: {page_title}\n"
+            f"• HTML Size: {len(home_html)} bytes\n"
+            f"• Total Links Found: {total_a}"
+        )
+        return None, None, None, [], diag
 
 
 async def fetch_by_mode(session, site_key, mode, fetch_url):
@@ -402,7 +463,7 @@ async def test_website(update: Update, context: ContextTypes.DEFAULT_TYPE):
     site_key, mode, fetch_url, items, info = await smart_detect_site(context.args[0])
 
     if not site_key:
-        await status_msg.edit_text(f"❌ <b>Failed!</b>\n📌 <b>Reason:</b> {html.escape(info)}", parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(f"❌ <b>Failed!</b>\n📌 <b>Diagnostics:</b>\n{html.escape(info)}", parse_mode=ParseMode.HTML)
         return
 
     latest = items[0]
@@ -432,7 +493,7 @@ async def add_website(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not site_key:
         await status_msg.edit_text(
             f"❌ <b>Website Add Nahi Ho Payi</b>\n"
-            f"📌 <b>Reason:</b> {html.escape(info)}",
+            f"📌 <b>Diagnostics:</b>\n{html.escape(info)}",
             parse_mode=ParseMode.HTML,
         )
         return
