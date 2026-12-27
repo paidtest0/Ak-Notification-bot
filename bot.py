@@ -1,41 +1,37 @@
 import html
 import logging
 import os
-import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import aiohttp
 import feedparser
 from bs4 import BeautifulSoup
+from pymongo import MongoClient
 from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-try:
-    import psycopg2
-except ImportError:
-    psycopg2 = None
-
-# ================= CONFIGURATION (Render Env Variables se aayega) =================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
-CHANNEL_ID = os.environ.get("CHANNEL_ID", "")
-DATABASE_URL = os.environ.get("DATABASE_URL", "")
-CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "30"))
-# ==================================================================================
+# ================= CONFIGURATION (Render Environment Variables) =================
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "").strip()
+MONGO_URI = os.environ.get("MONGO_URI", "").strip()
+CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL") or 30)
+# ==============================================================================
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
 )
 logger = logging.getLogger(__name__)
 
-DB_NAME = "monitor.db"
-USE_PG = bool(DATABASE_URL and psycopg2)
-
-# RAM Cache (Database par load kam rakhne aur speed badhane ke liye)
+# RAM Cache
 CACHED_SITES = set()
 CACHED_SEEN = set()
+
+# MongoDB Collections
+sites_col = None
+seen_col = None
 
 
 # ================= RENDER KEEP-ALIVE WEB SERVER =================
@@ -44,93 +40,56 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"Telegram Monitor Bot is Running!")
+        self.wfile.write(b"Telegram Monitor Bot (MongoDB) is Running!")
 
     def do_HEAD(self):
         self.send_response(200)
         self.end_headers()
 
     def log_message(self, format, *args):
-        pass  # Logs saaf rakhne ke liye
+        pass
 
 
 def start_web_server():
-    port = int(os.environ.get("PORT", 10000))
+    port = int(os.environ.get("PORT") or 10000)
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
     logger.info(f"HTTP server listening on port {port}")
     server.serve_forever()
 
 
-# ================= DATABASE FUNCTIONS =================
-def get_conn():
-    if USE_PG:
-        return psycopg2.connect(DATABASE_URL, connect_timeout=15)
-    return sqlite3.connect(DB_NAME)
-
-
+# ================= MONGODB FUNCTIONS =================
 def init_db():
-    conn = get_conn()
-    try:
-        c = conn.cursor()
-        c.execute("CREATE TABLE IF NOT EXISTS sites (url TEXT PRIMARY KEY)")
-        c.execute("CREATE TABLE IF NOT EXISTS seen_posts (link TEXT PRIMARY KEY)")
-        conn.commit()
+    global sites_col, seen_col
+    client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=15000)
+    client.admin.command("ping")
 
-        c.execute("SELECT url FROM sites")
-        CACHED_SITES.update(r[0] for r in c.fetchall())
+    db = client["tg_monitor_db"]
+    sites_col = db["sites"]
+    seen_col = db["seen_posts"]
 
-        c.execute("SELECT link FROM seen_posts")
-        CACHED_SEEN.update(r[0] for r in c.fetchall())
-        logger.info(f"DB Loaded ({'PostgreSQL' if USE_PG else 'SQLite'}): {len(CACHED_SITES)} sites, {len(CACHED_SEEN)} posts")
-    finally:
-        conn.close()
+    CACHED_SITES.update(doc["_id"] for doc in sites_col.find({}, {"_id": 1}))
+    CACHED_SEEN.update(doc["_id"] for doc in seen_col.find({}, {"_id": 1}))
+    logger.info(f"MongoDB Connected! Loaded {len(CACHED_SITES)} sites, {len(CACHED_SEEN)} posts")
 
 
 def add_site_db(url):
     CACHED_SITES.add(url)
-    conn = get_conn()
-    try:
-        c = conn.cursor()
-        if USE_PG:
-            c.execute("INSERT INTO sites (url) VALUES (%s) ON CONFLICT (url) DO NOTHING", (url,))
-        else:
-            c.execute("INSERT OR IGNORE INTO sites (url) VALUES (?)", (url,))
-        conn.commit()
-    finally:
-        conn.close()
+    sites_col.update_one({"_id": url}, {"$set": {"_id": url}}, upsert=True)
 
 
 def remove_site_db(url):
     if url not in CACHED_SITES:
         return False
     CACHED_SITES.discard(url)
-    conn = get_conn()
-    try:
-        c = conn.cursor()
-        if USE_PG:
-            c.execute("DELETE FROM sites WHERE url = %s", (url,))
-        else:
-            c.execute("DELETE FROM sites WHERE url = ?", (url,))
-        conn.commit()
-        return True
-    finally:
-        conn.close()
+    sites_col.delete_one({"_id": url})
+    return True
 
 
 def mark_post_seen(link):
     if link in CACHED_SEEN:
         return
     CACHED_SEEN.add(link)
-    conn = get_conn()
-    try:
-        c = conn.cursor()
-        if USE_PG:
-            c.execute("INSERT INTO seen_posts (link) VALUES (%s) ON CONFLICT (link) DO NOTHING", (link,))
-        else:
-            c.execute("INSERT OR IGNORE INTO seen_posts (link) VALUES (?)", (link,))
-        conn.commit()
-    finally:
-        conn.close()
+    seen_col.update_one({"_id": link}, {"$set": {"_id": link}}, upsert=True)
 
 
 # ================= FEED FETCHER =================
@@ -181,7 +140,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     msg = (
-        "👋 <b>Website Monitor Bot Ready Hai!</b>\n\n"
+        "👋 <b>Website Monitor Bot Ready Hai! (MongoDB)</b>\n\n"
         "<b>Commands:</b>\n"
         "• <code>/add https://example.com</code> - Website add karein\n"
         "• <code>/list</code> - Added websites dekhein\n"
@@ -211,7 +170,6 @@ async def add_website(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     add_site_db(feed_url)
 
-    # Purane posts save kar lein taaki channel spam na ho
     for entry in entries:
         link = entry.get("link")
         if link:
@@ -295,12 +253,11 @@ async def check_all_sites(context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
-    if not BOT_TOKEN or not ADMIN_ID or not CHANNEL_ID:
-        raise ValueError("BOT_TOKEN, ADMIN_ID, aur CHANNEL_ID Render Environment Variables me set karein!")
+    if not BOT_TOKEN or not ADMIN_ID or not CHANNEL_ID or not MONGO_URI:
+        raise ValueError("BOT_TOKEN, ADMIN_ID, CHANNEL_ID, aur MONGO_URI Render Environment Variables me set karein!")
 
     init_db()
 
-    # Render ke PORT check ko satisfy karne ke liye dummy web server
     threading.Thread(target=start_web_server, daemon=True).start()
 
     app = Application.builder().token(BOT_TOKEN).build()
